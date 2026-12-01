@@ -114,6 +114,61 @@ codex exec --skip-git-repo-check --sandbox read-only -c 'model_reasoning_effort=
 - 诊断脚本对真实配置输出：token 三处一致、`NO_PROXY` 通过、
   `/health` 200、匿名 `/v1/models` 401、带 token 200。
 
+## Codex 0.172 的 custom `exec` 与第三方代理不兼容
+
+如果 Codex 能正常回复文本，但所有命令工具都立即失败，典型日志是：
+
+```text
+Fatal error: tool exec invoked with incompatible payload
+```
+
+此时先看模型目录中的 `tool_mode`。Codex 0.172 的部分模型标记为
+`code_mode_only`，只向模型暴露一个自由格式（custom）的 `exec` 工具。官方
+OpenAI Responses API 会返回 `custom_tool_call`，但一些 OpenAI 兼容代理会把它
+降级成普通 `function_call`，参数变成 `{"input":"..."}`。Codex 随后按 custom
+payload 解析，于是每一个 `exec` 都返回 `aborted` 或
+`tool exec invoked with incompatible payload`。
+
+检查：
+
+```powershell
+codex debug models |
+  ConvertFrom-Json |
+  % models |
+  ? slug -eq 'gpt-6.2-sol' |
+  select slug, tool_mode
+```
+
+修复工具会读取当前生效的模型目录，把所选模型改成 `tool_mode = "direct"`，
+生成 `%USERPROFILE%\.codex\models-win-direct.json`，并在 `config.toml` 中设置
+`model_catalog_json`。它还会清理 Codex 0.172 已忽略的三个根配置项、重复的
+subagent 并发上限，以及会触发 `helper_unknown_error` 的 `[windows] elevated`
+sandbox 配置。
+
+先做只读诊断：
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\windows\Repair-CodexToolMode.ps1
+```
+
+应用修复并重启托管 app-server：
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\windows\Repair-CodexToolMode.ps1 -Apply -RestartAppServer
+```
+
+修复成功的标志是 `debug prompt-input` 中出现普通的 `exec_command` 工具，而不是
+只有 custom `exec`：
+
+```powershell
+codex debug prompt-input probe |
+  Select-String 'exec_command'
+```
+
+`models-win-direct.json` 是模型目录的覆盖层。升级 Codex 或切换模型后，重新运行上面
+的 `-Apply -RestartAppServer`，脚本会按新版本重新生成目录。离线自检可运行
+`-SelfTest`。
+
 ## 注意
 
 - 修改 `NO_PROXY` 后，已经在运行的 Codex/终端不会自动继承，需要重启进程。
